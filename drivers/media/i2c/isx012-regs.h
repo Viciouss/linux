@@ -8337,6 +8337,82 @@ static const struct isx012_reg ISX012_Shading_2[] =
 {0x01BC,0x57,0x01},    // CXC ON SHD ON INP ON GAIN ON
 };
 
+static const struct isx012_reg ISX012_Halfrelease_Mode[] =
+{
+{0x00B2,0x03,0x01},    //AFMODE_MONI : AF OFF
+{0x00B3,0x00,0x01},    //AFMODE_HREL :
+{0xFFFF,0x42,0x01},//$wait, 66
+{0x0081,0x01,0x01},    //MODESEL
+};
+
+static const struct isx012_reg ISX012_AF_Cancel_Macro_ON[] =
+{
+{0x00B2,0x02,0x01},    //AFMODE_MONI : Manual AF mode
+{0x0081,0x00,0x01},    //MODESEL : Monitoring mode
+{0x6648,0x02BC,0x02},    //AF_MANUAL_POS : MANUA AF search start position
+{0x00B1,0x01,0x01},    //AF_RESTART_F
+};
+
+static const struct isx012_reg ISX012_AF_Cancel_Macro_OFF[] =
+{
+{0x00B2,0x02,0x01},    //AFMODE_MONI : Manual AF mode
+{0x0081,0x00,0x01},    //MODESEL : Monitoring mode
+{0x6648,0x00C8,0x02},    //AF_MANUAL_POS : MANUA AF search start position
+{0x00B1,0x01,0x01},    //AF_RESTART_F
+};
+
+static const struct isx012_reg ISX012_AF_ReStart[] =
+{
+{0x00B1,0x01,0x01},    //AF_RESTART_F
+};
+
+static const struct isx012_reg ISX012_AF_Macro_OFF[] =
+{
+{0x0081,0x00,0x01},    //MODESEL : Monitoring mode
+{0x6648,0x00C8,0x02},    //AF_MANUAL_POS : MANUA AF search start position
+{0x66DC,0x02BC,0x02},    //AF_JUDGE_MONO_POS_S
+{0x665A,0x00C8,0x02},    // AF_LENSPOS_ON_AFNG :
+{0x028E,0x00,0x01},    //AF_SEARCH_DIR : NEAR->FAR
+{0x00B3,0x00,0x01},    //AFMODE_HREL : Manual AF mode
+{0x00B2,0x02,0x01},    //AFMODE_MONI : Manual AF mode
+{0xFFFF,0x21,0x01},//$wait, 33
+};
+
+static const struct isx012_reg ISX012_AF_Macro_ON[] =
+{
+{0x0081,0x00,0x01},    //MODESEL : Monitoring mode
+{0x6648,0x02BC,0x02},    //AF_MANUAL_POS : MANUA AF search start position
+{0x66DC,0x00C8,0x02},    //AF_JUDGE_MONO_POS_S
+{0x665A,0x02BC,0x02},    // AF_LENSPOS_ON_AFNG :
+{0x028E,0x01,0x01},    //AF_SEARCH_DIR : NEAR->FAR
+{0x00B3,0x00,0x01},    //AFMODE_HREL : Manual AF mode
+{0x00B2,0x02,0x01},    //AFMODE_MONI : Manual AF mode
+{0xFFFF,0x21,0x01},//$wait, 33
+};
+
+static const struct isx012_reg ISX012_AF_TouchSAF_OFF[] =
+{
+{0xFFFF,0x42,0x01},//$wait, 66
+{0x00B2,0x03,0x01},    //AFMODE_MONI : AF OFF
+{0x00B3,0x03,0x01},    //AFMODE_HREL : AF OFF
+{0x0081,0x00,0x01},    //MODESEL
+};
+
+static const struct isx012_reg ISX012_Sensor_Off_VCM[] =
+{
+{0x6674,0x00,0x01},    // AF_MONICHG_MOVE_F
+{0x00B2,0x02,0x01},    //AFMODE_MONI : Manual AF mode
+{0x0081,0x00,0x01},    //MODESEL : Monitoring mode
+{0x6600,0x0000,0x02},    // AF_SEARCH_AREA_LOW
+{0x6666,0x0000,0x02},    // AF_AREA_LOW_TYPE1
+{0x6648,0x00C8,0x02},    // AF_MANUAL_POS :
+{0x00B1,0x01,0x01},    //AF_RESTART_F
+{0xFFFF,0x64,0x01},    // $wait, 100
+{0x6648,0x0019,0x02},    // AF_MANUAL_POS :
+{0x00B1,0x01,0x01},    // AF_RESTART_F
+{0xFFFF,0x64,0x01},    // $wait, 100
+};
+
 static const struct isx012_reg ISX012_Preview_Mode[] =
 {
 {0x5000,0x00,0x01}, /* CPUEXT, added by SAMSUNG TN */

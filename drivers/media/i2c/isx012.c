@@ -14,15 +14,17 @@
  * s5p-mipi-csis + s5p-fimc). This driver only re-implements what is
  * needed to bring the sensor up and stream YUV422 preview frames:
  * power sequencing, the PLL/init/shading-calibration register
- * sequence, resolution changes and a handful of standard V4L2
- * controls (exposure bias, exposure metering, ISO, colorfx) backed
- * by the original tuning tables in isx012-regs.h.
+ * sequence, resolution changes, single-shot autofocus (the sensor
+ * also drives the VCM lens) and a handful of standard V4L2 controls
+ * (exposure bias, exposure metering, ISO, colorfx) backed by the
+ * original tuning tables in isx012-regs.h.
  *
  * Deliberately NOT ported (left as future work, and not required to
- * get a working viewfinder): autofocus (the sensor also drives a VCM
- * lens), flash strobe control, still-capture mode transition/high
- * resolution capture, scene modes, ESD recovery and the I2C burst
- * write optimisation used by the original driver during init.
+ * get a working viewfinder): touch/continuous autofocus and the
+ * pre-flash AF sequence, flash strobe control, still-capture mode
+ * transition/high resolution capture, scene modes, ESD recovery and
+ * the I2C burst write optimisation used by the original driver
+ * during init.
  */
 
 #include <linux/clk.h>
@@ -37,6 +39,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/videodev2.h>
+#include <linux/workqueue.h>
 #include <asm/unaligned.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-ctrls.h>
@@ -59,12 +62,17 @@
 #define REG_INTCLR			0x0012
 #define REG_INTBIT_OM			0x01
 #define REG_INTBIT_CM			0x02
+#define REG_INTBIT_AF			0x10
 #define REG_HSIZE_MONI			0x0090
 #define REG_VSIZE_MONI			0x0096
 #define REG_STREAM			0x00BF
 #define REG_STREAM_STS			0x00DC
 #define REG_STREAM_STS_ACTIVE		0x04
 #define REG_ENDIAN_SEL			0x5008
+#define REG_AF_STATE			0x8B8A
+#define REG_AF_STATE_DONE		8
+#define REG_AF_RESULT			0x8B8B
+#define REG_AF_RESULT_OK		0x01
 
 /* OTP lens-shading calibration registers, see isx012_load_shading() */
 #define REG_OTP1_FLAG			0x004F
@@ -94,6 +102,14 @@
  */
 #define ISX012_I2C_RETRIES		5
 #define ISX012_I2C_RETRY_MS		10
+
+/*
+ * The vendor driver waits 40 ms after entering half-release mode, then
+ * polls the AF state for up to 550 x 10 ms.
+ */
+#define ISX012_AF_SETTLE_MS		40
+#define ISX012_AF_POLL_MS		20
+#define ISX012_AF_POLL_RETRIES		275
 
 enum {
 	ISX012_SUPP_CORE,	/* 3MP_CORE_1.2V */
@@ -154,6 +170,13 @@ struct isx012 {
 	struct v4l2_ctrl *auto_iso;
 	struct v4l2_ctrl *iso;
 	struct v4l2_ctrl *colorfx;
+	struct v4l2_ctrl *af_range;
+
+	/* Single-shot autofocus, protected by lock */
+	struct delayed_work af_work;
+	unsigned int af_polls;
+	bool af_busy;
+	u32 af_status;
 };
 
 static inline struct isx012 *sd_to_isx012(struct v4l2_subdev *sd)
@@ -415,6 +438,135 @@ static int isx012_load_shading(struct isx012 *sensor)
 	return isx012_copy_otp(sensor, bank->preb, REG_SHADING_PREB, 0x3FF0, 4);
 }
 
+/* -------------------------------------------------------------------
+ * Autofocus. Only the single-shot AF of the original driver's
+ * isx012_do_af() is implemented: the sensor searches while in
+ * half-release mode, then goes back to monitoring with the lens left
+ * where the search ended. The original driver blocked in a workqueue
+ * for the whole search; here a delayed work polls the result so that
+ * sensor->lock is only held for single register accesses.
+ * -------------------------------------------------------------------
+ */
+static bool isx012_af_macro(struct isx012 *sensor)
+{
+	return sensor->af_range->val == V4L2_AUTO_FOCUS_RANGE_MACRO;
+}
+
+/* Put the lens back to the start position of the selected range. */
+static int isx012_af_return_focus(struct isx012 *sensor)
+{
+	if (isx012_af_macro(sensor))
+		return isx012_write_table(sensor, ISX012_AF_Macro_ON);
+
+	return isx012_write_table(sensor, ISX012_AF_Macro_OFF);
+}
+
+static int isx012_af_start(struct isx012 *sensor)
+{
+	int ret;
+
+	if (sensor->af_busy)
+		return 0;
+
+	ret = isx012_write_table(sensor, ISX012_Halfrelease_Mode);
+	if (ret)
+		return ret;
+
+	sensor->af_busy = true;
+	sensor->af_polls = 0;
+	sensor->af_status = V4L2_AUTO_FOCUS_STATUS_BUSY;
+	schedule_delayed_work(&sensor->af_work,
+			      msecs_to_jiffies(ISX012_AF_SETTLE_MS));
+	return 0;
+}
+
+/*
+ * Abort a running search, or release the focus a finished one left
+ * behind. Called with sensor->lock held, so the work can only be
+ * cancelled asynchronously; it backs off once af_busy is cleared.
+ */
+static int isx012_af_stop(struct isx012 *sensor)
+{
+	int ret;
+
+	if (!sensor->af_busy &&
+	    sensor->af_status == V4L2_AUTO_FOCUS_STATUS_IDLE)
+		return 0;
+
+	cancel_delayed_work(&sensor->af_work);
+	sensor->af_busy = false;
+	sensor->af_status = V4L2_AUTO_FOCUS_STATUS_IDLE;
+
+	if (isx012_af_macro(sensor))
+		ret = isx012_write_table(sensor, ISX012_AF_Cancel_Macro_ON);
+	else
+		ret = isx012_write_table(sensor, ISX012_AF_Cancel_Macro_OFF);
+	if (ret)
+		return ret;
+
+	return isx012_af_return_focus(sensor);
+}
+
+static int isx012_af_set_range(struct isx012 *sensor)
+{
+	int ret;
+
+	/* The range tables switch back to manual focus in monitoring mode */
+	cancel_delayed_work(&sensor->af_work);
+	sensor->af_busy = false;
+	sensor->af_status = V4L2_AUTO_FOCUS_STATUS_IDLE;
+
+	ret = isx012_af_return_focus(sensor);
+	if (ret || !sensor->streaming)
+		return ret;
+
+	return isx012_write_table(sensor, ISX012_AF_ReStart);
+}
+
+static void isx012_af_work(struct work_struct *work)
+{
+	struct isx012 *sensor = container_of(to_delayed_work(work),
+					      struct isx012, af_work);
+	bool done = false;
+	u32 val = 0;
+	int ret;
+
+	mutex_lock(&sensor->lock);
+
+	/* Stopped, or the stream went away, since this was scheduled */
+	if (!sensor->af_busy)
+		goto unlock;
+
+	ret = isx012_read(sensor, REG_AF_STATE, &val, 1);
+	if (!ret && val == REG_AF_STATE_DONE) {
+		done = true;
+	} else if (!ret && ++sensor->af_polls < ISX012_AF_POLL_RETRIES) {
+		schedule_delayed_work(&sensor->af_work,
+				      msecs_to_jiffies(ISX012_AF_POLL_MS));
+		goto unlock;
+	} else if (!ret) {
+		dev_warn(sensor->dev, "AF timeout, state 0x%x\n", val);
+	}
+
+	isx012_write(sensor, REG_INTCLR, REG_INTBIT_AF, 1);
+	if (done) {
+		ret = isx012_read(sensor, REG_AF_RESULT, &val, 1);
+		done = !ret && val == REG_AF_RESULT_OK;
+	}
+
+	/* Back to monitoring, the lens stays where the search ended */
+	isx012_write_table(sensor, ISX012_AF_TouchSAF_OFF);
+
+	sensor->af_busy = false;
+	sensor->af_status = done ? V4L2_AUTO_FOCUS_STATUS_REACHED :
+				   V4L2_AUTO_FOCUS_STATUS_FAILED;
+	dev_dbg(sensor->dev, "AF %s after %u polls\n",
+		done ? "reached" : "failed", sensor->af_polls);
+
+unlock:
+	mutex_unlock(&sensor->lock);
+}
+
 /*
  * Full sensor bring-up sequence: PLL/clock setup, releasing the
  * hardware standby pin, per-unit shading calibration and finally the
@@ -550,6 +702,12 @@ err_core:
 
 static void isx012_power_off(struct isx012 *sensor)
 {
+	/*
+	 * Park the lens in two steps before its supply goes away, like the
+	 * vendor driver's soft-landing, instead of letting it drop.
+	 */
+	isx012_write_table(sensor, ISX012_Sensor_Off_VCM);
+
 	regulator_disable(sensor->supplies[ISX012_SUPP_AF].consumer);
 	udelay(10);
 
@@ -572,12 +730,18 @@ static void isx012_power_off(struct isx012 *sensor)
 
 	/* The sensor comes back up halted, see isx012_hw_init(). */
 	sensor->streaming = false;
+	sensor->af_busy = false;
+	sensor->af_status = V4L2_AUTO_FOCUS_STATUS_IDLE;
 }
 
 static int isx012_set_power(struct v4l2_subdev *sd, int on)
 {
 	struct isx012 *sensor = sd_to_isx012(sd);
 	int ret = 0;
+
+	/* The work takes sensor->lock, so this can't be done under it */
+	if (!on)
+		cancel_delayed_work_sync(&sensor->af_work);
 
 	mutex_lock(&sensor->lock);
 
@@ -757,12 +921,24 @@ static int isx012_set_stream(struct v4l2_subdev *sd, int enable)
 	struct isx012 *sensor = sd_to_isx012(sd);
 	int ret = 0;
 
+	/* The work takes sensor->lock, so this can't be done under it */
+	if (!enable)
+		cancel_delayed_work_sync(&sensor->af_work);
+
 	mutex_lock(&sensor->lock);
 
 	if (sensor->streaming == !!enable)
 		goto done;
 
 	if (enable) {
+		/*
+		 * An autofocus run changes the mode as well and leaves the
+		 * CM bit set, don't mistake that for the change below.
+		 */
+		ret = isx012_write(sensor, REG_INTCLR, REG_INTBIT_CM, 1);
+		if (ret)
+			goto done;
+
 		ret = isx012_write(sensor, REG_HSIZE_MONI,
 				    sensor->format.width, 2);
 		if (ret)
@@ -783,6 +959,11 @@ static int isx012_set_stream(struct v4l2_subdev *sd, int enable)
 
 		ret = isx012_write(sensor, REG_STREAM, 0x00, 1);
 	} else {
+		/* Leave half-release mode if a search was still running */
+		if (sensor->af_busy)
+			isx012_af_stop(sensor);
+		sensor->af_status = V4L2_AUTO_FOCUS_STATUS_IDLE;
+
 		ret = isx012_write(sensor, REG_STREAM, 0x01, 1);
 		if (!ret)
 			ret = isx012_wait_stream_off(sensor);
@@ -903,10 +1084,19 @@ static int isx012_s_ctrl(struct v4l2_ctrl *ctrl)
 	 * only meaningful once the sensor is powered; if it isn't, the
 	 * cached ctrl->val is pushed to hardware from isx012_set_power().
 	 */
+	if (ctrl->id == V4L2_CID_AUTO_FOCUS_START && !sensor->streaming)
+		return -EBUSY;
+
 	if (!sensor->power_count)
 		return 0;
 
 	switch (ctrl->id) {
+	case V4L2_CID_AUTO_FOCUS_START:
+		return isx012_af_start(sensor);
+	case V4L2_CID_AUTO_FOCUS_STOP:
+		return isx012_af_stop(sensor);
+	case V4L2_CID_AUTO_FOCUS_RANGE:
+		return isx012_af_set_range(sensor);
 	case V4L2_CID_AUTO_EXPOSURE_BIAS:
 		return isx012_apply_ev_bias(sensor, ctrl->val);
 	case V4L2_CID_EXPOSURE_METERING:
@@ -923,7 +1113,21 @@ static int isx012_s_ctrl(struct v4l2_ctrl *ctrl)
 	}
 }
 
+static int isx012_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct isx012 *sensor = container_of(ctrl->handler, struct isx012,
+					      ctrl_handler);
+
+	if (ctrl->id != V4L2_CID_AUTO_FOCUS_STATUS)
+		return -EINVAL;
+
+	/* Kept up to date by isx012_af_work(), no register access here */
+	ctrl->val = sensor->af_status;
+	return 0;
+}
+
 static const struct v4l2_ctrl_ops isx012_ctrl_ops = {
+	.g_volatile_ctrl = isx012_g_volatile_ctrl,
 	.s_ctrl = isx012_s_ctrl,
 };
 
@@ -933,7 +1137,7 @@ static int isx012_init_controls(struct isx012 *sensor)
 	struct v4l2_ctrl_handler *hdl = &sensor->ctrl_handler;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(hdl, 5);
+	ret = v4l2_ctrl_handler_init(hdl, 9);
 	if (ret)
 		return ret;
 	hdl->lock = &sensor->lock;
@@ -960,6 +1164,21 @@ static int isx012_init_controls(struct isx012 *sensor)
 	sensor->colorfx = v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_COLORFX,
 			V4L2_COLORFX_SOLARIZATION, ~0x202f,
 			V4L2_COLORFX_NONE);
+
+	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_AUTO_FOCUS_START, 0, 0, 0, 0);
+	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_AUTO_FOCUS_STOP, 0, 0, 0, 0);
+	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_AUTO_FOCUS_STATUS, 0,
+			V4L2_AUTO_FOCUS_STATUS_BUSY |
+			V4L2_AUTO_FOCUS_STATUS_REACHED |
+			V4L2_AUTO_FOCUS_STATUS_FAILED,
+			0, V4L2_AUTO_FOCUS_STATUS_IDLE);
+
+	sensor->af_range = v4l2_ctrl_new_std_menu(hdl, ops,
+			V4L2_CID_AUTO_FOCUS_RANGE,
+			V4L2_AUTO_FOCUS_RANGE_MACRO,
+			~(BIT(V4L2_AUTO_FOCUS_RANGE_NORMAL) |
+			  BIT(V4L2_AUTO_FOCUS_RANGE_MACRO)),
+			V4L2_AUTO_FOCUS_RANGE_NORMAL);
 
 	if (hdl->error) {
 		ret = hdl->error;
@@ -994,6 +1213,7 @@ static int isx012_probe(struct i2c_client *client)
 
 	sensor->dev = dev;
 	mutex_init(&sensor->lock);
+	INIT_DELAYED_WORK(&sensor->af_work, isx012_af_work);
 
 	sensor->clock = devm_clk_get(dev, ISX012_CLK_NAME);
 	if (IS_ERR(sensor->clock))
@@ -1059,6 +1279,8 @@ static void isx012_remove(struct i2c_client *client)
 	struct isx012 *sensor = sd_to_isx012(sd);
 
 	v4l2_async_unregister_subdev(sd);
+
+	cancel_delayed_work_sync(&sensor->af_work);
 
 	mutex_lock(&sensor->lock);
 	if (sensor->power_count) {
