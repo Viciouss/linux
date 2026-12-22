@@ -1062,8 +1062,13 @@ static long move_present_ptes(struct mm_struct *mm,
 	unsigned long src_start = src_addr;
 	unsigned long src_end;
 
-	len = pmd_addr_end(dst_addr, dst_addr + len) - dst_addr;
-	src_end = pmd_addr_end(src_addr, src_addr + len);
+	/*
+	 * Stay within one page table on both sides. pmd_addr_end() can't be
+	 * used, it doesn't clamp when the pmd level is folded (e.g. arm 2-level).
+	 */
+	len = min3(len, PMD_SIZE - (dst_addr & ~PMD_MASK),
+		   PMD_SIZE - (src_addr & ~PMD_MASK));
+	src_end = src_addr + len;
 	flush_cache_range(src_vma, src_addr, src_end);
 	double_pt_lock(dst_ptl, src_ptl);
 
