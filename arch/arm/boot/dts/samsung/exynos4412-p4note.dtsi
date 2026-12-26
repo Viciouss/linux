@@ -655,8 +655,42 @@
 };
 
 &gpu {
+	/*
+	 * MPLL runs at 800 MHz, so the G3D divider can only make 400 MHz out
+	 * of a 440 MHz request. Feed G3D from VPLL, parked at 440 MHz.
+	 * VPLL also drives sclk_pixel, so keep that near its old 108 MHz.
+	 */
+	assigned-clocks = <&clock CLK_SCLK_VPLL>,
+			  <&clock CLK_MOUT_G3D1>,
+			  <&clock CLK_MOUT_G3D>,
+			  <&clock CLK_FOUT_VPLL>,
+			  <&clock CLK_SCLK_PIXEL>;
+	assigned-clock-parents = <&clock CLK_FOUT_VPLL>,
+				 <&clock CLK_SCLK_VPLL>,
+				 <&clock CLK_MOUT_G3D1>;
+	assigned-clock-rates = <0>, <0>, <0>, <440000000>, <110000000>;
 	mali-supply = <&buck4_reg>;
 	status = "okay";
+};
+
+/* Integer fractions of the 440 MHz VPLL */
+&gpu_opp_table {
+	/delete-node/ opp-160000000;
+	/delete-node/ opp-267000000;
+	/delete-node/ opp-350000000;
+
+	opp-147000000 {
+		opp-hz = /bits/ 64 <147000000>;
+		opp-microvolt = <875000>;
+	};
+	opp-220000000 {
+		opp-hz = /bits/ 64 <220000000>;
+		opp-microvolt = <900000>;
+	};
+	/* No per-chip voltage table here, so cover the slower chips too */
+	opp-440000000 {
+		opp-microvolt = <1075000>;
+	};
 };
 
 &hsotg {
