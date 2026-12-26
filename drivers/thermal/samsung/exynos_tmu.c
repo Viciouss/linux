@@ -12,6 +12,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -425,6 +426,9 @@ static void exynos4412_tmu_initialize(struct platform_device *pdev)
 		ctrl = readl(data->base + EXYNOS_TMU_TRIMINFO_CON2);
 		ctrl |= EXYNOS_TRIMINFO_RELOAD_ENABLE;
 		writel(ctrl, data->base + EXYNOS_TMU_TRIMINFO_CON2);
+
+		/* TRIMINFO is not valid until the reload has finished */
+		usleep_range(1000, 2000);
 	}
 
 	/* On exynos5420 the triminfo register is in the shared space */
@@ -434,6 +438,9 @@ static void exynos4412_tmu_initialize(struct platform_device *pdev)
 		trim_info = readl(data->base + EXYNOS_TMU_REG_TRIMINFO);
 
 	sanitize_temp_error(data, trim_info);
+
+	dev_info(&pdev->dev, "trim info 0x%08x, using %u\n", trim_info,
+		 data->temp_error1);
 }
 
 static void exynos5433_tmu_set_trip_temp(struct exynos_tmu_data *data,
