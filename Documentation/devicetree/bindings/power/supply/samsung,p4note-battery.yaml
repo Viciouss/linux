@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/samsung,p4note-battery.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Galaxy Note 10.1 (p4note) charging policy
+
+maintainers:
+  - Martin Jücker <martin.juecker@gmail.com>
+
+description: |
+  The Galaxy Note 10.1 charges its battery with an SMB347 and measures it
+  with a MAX17042 fuel gauge. The thermistor of the battery is connected to
+  the fuel gauge only, so the charger has to be stopped by software when the
+  battery leaves its temperature range. The same applies to the full charge
+  and recharge cycle and to the maximum charging time of the vendor firmware.
+
+properties:
+  compatible:
+    const: samsung,p4note-battery
+
+  charger:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The SMB347 charger.
+
+  fuel-gauge:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The MAX17042 fuel gauge.
+
+  extcon:
+    maxItems: 1
+    description:
+      Extcon device reporting the charger type. The maximum charging time
+      only applies to dedicated chargers.
+
+  samsung,temp-high-millicelsius:
+    $ref: /schemas/types.yaml#/definitions/int32
+    default: 50000
+    description: Charging stops at this battery temperature.
+
+  samsung,temp-high-recovery-millicelsius:
+    $ref: /schemas/types.yaml#/definitions/int32
+    default: 42000
+    description: Charging resumes below this battery temperature.
+
+  samsung,temp-low-recovery-millicelsius:
+    $ref: /schemas/types.yaml#/definitions/int32
+    default: 0
+    description: Charging resumes above this battery temperature.
+
+  samsung,temp-low-millicelsius:
+    $ref: /schemas/types.yaml#/definitions/int32
+    default: -5000
+    description: Charging stops at this battery temperature.
+
+  samsung,recharge-voltage-microvolt:
+    default: 4150000
+    description: A full battery is charged again below this cell voltage.
+
+  samsung,charge-duration-sec:
+    default: 36000
+    description: Maximum time to charge from a dedicated charger.
+
+  samsung,recharge-duration-sec:
+    default: 5400
+    description: Maximum time of a recharge from a dedicated charger.
+
+required:
+  - compatible
+  - charger
+  - fuel-gauge
+
+additionalProperties: false
+
+examples:
+  - |
+    battery-policy {
+        compatible = "samsung,p4note-battery";
+        charger = <&charger>;
+        fuel-gauge = <&fuel_gauge>;
+        extcon = <&extcon>;
+    };

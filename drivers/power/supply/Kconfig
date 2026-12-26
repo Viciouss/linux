@@ -719,6 +719,21 @@ config CHARGER_SMB347
 	  Say Y to include support for Summit Microelectronics SMB345,
 	  SMB347 or SMB358 Battery Charger.
 
+config BATTERY_P4NOTE
+	tristate "Samsung Galaxy Note 10.1 (p4note) charging policy"
+	depends on OF
+	depends on CHARGER_SMB347 && BATTERY_MAX17042
+	depends on RTC_CLASS
+	depends on EXTCON || !EXTCON
+	help
+	  Say Y to include the charging policy of the Samsung Galaxy
+	  Note 10.1. It stops the SMB347 charger when the battery is too
+	  hot, too cold, full or charged for too long, and it corrects the
+	  capacities learned by the MAX17042 fuel gauge.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called p4note-battery.
+
 config CHARGER_TPS65090
 	tristate "TPS65090 battery charger driver"
 	depends on MFD_TPS65090

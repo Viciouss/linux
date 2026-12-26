@@ -9,6 +9,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/err.h>
 #include <linux/extcon.h>
 #include <linux/gpio.h>
@@ -23,6 +24,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
+#include <linux/workqueue.h>
 
 #include <dt-bindings/power/summit,smb347-charger.h>
 
@@ -319,6 +321,8 @@
 
 #define SMB347_MAX_REGISTER			0x3f
 
+#define ONLINE_RECHECK_DELAY_MS			1000
+
 /**
  * struct smb347_charger - smb347 charger instance
  * @dev: pointer to device
@@ -374,6 +378,9 @@
  * @config_lock: serializes the cable updates and the writes to the
  *		 configuration registers, which need %CMD_A_ALLOW_WRITE
  * @cable_mode: CMD_B mode applied for the current cable, -1 if none yet
+ * @online_work: checks the power source again after a cable event
+ * @charge_inhibit: charging is kept disabled even with a valid power source
+ *		    (%POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
  *
  * @use_main, @use_usb, and @use_usb_otg are means to enable/disable
  * hardware support for these. This is useful when we want to have for
@@ -433,6 +440,8 @@ struct smb347_charger {
 	struct notifier_block	cable_notifier;
 	struct mutex		config_lock;
 	int			cable_mode;
+	struct delayed_work	online_work;
+	bool			charge_inhibit;
 };
 
 enum smb_charger_chipid {
@@ -540,6 +549,34 @@ static int smb347_update_ps_status(struct smb347_charger *smb)
 }
 
 /*
+ * Without an interrupt nothing reports a power source that appears or
+ * disappears after the cable event, so look for a change and report it.
+ */
+static void smb347_refresh_ps_status(struct smb347_charger *smb)
+{
+	if (smb347_update_ps_status(smb) <= 0)
+		return;
+
+	dev_info(smb->dev, "input power %s\n",
+		 smb->usb_online || smb->mains_online ? "present" : "removed");
+
+	if (smb->mains)
+		power_supply_changed(smb->mains);
+	if (smb->usb)
+		power_supply_changed(smb->usb);
+}
+
+static void smb347_online_work(struct work_struct *work)
+{
+	struct smb347_charger *smb = container_of(to_delayed_work(work),
+					struct smb347_charger, online_work);
+
+	mutex_lock(&smb->config_lock);
+	smb347_refresh_ps_status(smb);
+	mutex_unlock(&smb->config_lock);
+}
+
+/*
  * smb347_is_ps_online - returns whether input power source is connected
  * @smb: pointer to smb347 charger instance
  *
@@ -585,6 +622,11 @@ static int smb347_charging_set(struct smb347_charger *smb, bool enable)
 	if (enable && smb->usb_vbus_enabled) {
 		dev_dbg(smb->dev, "charging not enabled because USB is in host mode\n");
 		return 0;
+	}
+
+	if (enable && smb->charge_inhibit) {
+		dev_dbg(smb->dev, "charging is inhibited\n");
+		enable = false;
 	}
 
 	return regmap_update_bits(smb->regmap, CMD_A, CMD_A_CHG_ENABLED,
@@ -1406,6 +1448,30 @@ static int smb347_get_charging_status(struct smb347_charger *smb,
 	return status;
 }
 
+/*
+ * CMD_A_CHG_ENABLED is ignored while the EN pin controls the charging. That
+ * is the factory configuration, so program the chip again if it came back.
+ */
+static int smb347_apply_charge_behaviour(struct smb347_charger *smb)
+{
+	unsigned int val;
+	int ret;
+
+	if (smb->enable_control == SMB3XX_CHG_ENABLE_SW) {
+		ret = regmap_read(smb->regmap, CFG_PIN, &val);
+		if (ret < 0)
+			return ret;
+
+		if (val & CFG_PIN_EN_CTRL_ACTIVE_HIGH) {
+			dev_warn(smb->dev, "configuration lost, CFG_PIN = %#x\n",
+				 val);
+			return smb347_hw_init(smb);
+		}
+	}
+
+	return smb347_start_stop_charging(smb);
+}
+
 static int smb347_set_property_locked(struct power_supply *psy,
 				      enum power_supply_property psp,
 				      const union power_supply_propval *val)
@@ -1422,6 +1488,21 @@ static int smb347_set_property_locked(struct power_supply *psy,
 
 		ret = set_const_charge_current(smb, val->intval);
 		smb347_set_writable(smb, false, false);
+		return ret;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		switch (val->intval) {
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
+			smb->charge_inhibit = false;
+			break;
+		case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+			smb->charge_inhibit = true;
+			break;
+		default:
+			return -EINVAL;
+		}
+
+		ret = smb347_apply_charge_behaviour(smb);
+		power_supply_changed(psy);
 		return ret;
 	default:
 		return -EPERM;
@@ -1472,6 +1553,9 @@ static int smb347_get_property_locked(struct power_supply *psy,
 		break;
 
 	case POWER_SUPPLY_PROP_ONLINE:
+		if (smb->irq_unsupported)
+			smb347_refresh_ps_status(smb);
+
 		if (psy->desc->type == POWER_SUPPLY_TYPE_USB)
 			val->intval = smb->usb_online;
 		else
@@ -1492,6 +1576,12 @@ static int smb347_get_property_locked(struct power_supply *psy,
 		val->intval = ret;
 		break;
 
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = smb->charge_inhibit ?
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
+			POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		break;
+
 	default:
 		return -EINVAL;
 	}
@@ -1508,9 +1598,11 @@ static int smb347_set_property(struct power_supply *psy,
 	int ret;
 
 	mutex_lock(&smb->config_lock);
-	disable_irq(client->irq);
+	if (!smb->irq_unsupported)
+		disable_irq(client->irq);
 	ret = smb347_set_property_locked(psy, psp, val);
-	enable_irq(client->irq);
+	if (!smb->irq_unsupported)
+		enable_irq(client->irq);
 	mutex_unlock(&smb->config_lock);
 
 	return ret;
@@ -1541,7 +1633,14 @@ static enum power_supply_property smb347_properties[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
+
+static int smb347_property_is_writeable(struct power_supply *psy,
+					enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
+}
 
 static bool smb347_volatile_reg(struct device *dev, unsigned int reg)
 {
@@ -1672,6 +1771,12 @@ static int extcon_cable_event(struct notifier_block *nb,
 		container_of(nb, struct smb347_charger, cable_notifier);
 	dev_info(smb->dev, "received extcon cable event, triggering scheduled work...");
 	extcon_cable_worker(smb);
+
+	/* the input voltage is still falling when the cable is removed */
+	if (smb->irq_unsupported)
+		mod_delayed_work(system_freezable_wq, &smb->online_work,
+				 msecs_to_jiffies(ONLINE_RECHECK_DELAY_MS));
+
 	return NOTIFY_OK;
 }
 
@@ -1948,7 +2053,11 @@ static const struct regmap_config smb347_regmap = {
 	.volatile_reg	= smb347_volatile_reg,
 	.readable_reg	= smb347_readable_reg,
 	.writeable_reg	= smb347_writable_reg,
-	.cache_type	= REGCACHE_RBTREE,
+	/*
+	 * The chip can fall back to its factory configuration behind our back,
+	 * a cache would then hide that and skip the writes that restore it.
+	 */
+	.cache_type	= REGCACHE_NONE,
 };
 
 static const struct regulator_ops smb347_usb_vbus_regulator_ops = {
@@ -1964,6 +2073,7 @@ static const struct power_supply_desc smb347_mains_desc = {
 	.type		= POWER_SUPPLY_TYPE_MAINS,
 	.get_property	= smb347_get_property,
 	.set_property	= smb347_set_property,
+	.property_is_writeable = smb347_property_is_writeable,
 	.properties	= smb347_properties,
 	.num_properties	= ARRAY_SIZE(smb347_properties),
 };
@@ -1973,6 +2083,7 @@ static const struct power_supply_desc smb347_usb_desc = {
 	.type		= POWER_SUPPLY_TYPE_USB,
 	.get_property	= smb347_get_property,
 	.set_property	= smb347_set_property,
+	.property_is_writeable = smb347_property_is_writeable,
 	.properties	= smb347_properties,
 	.num_properties	= ARRAY_SIZE(smb347_properties),
 };
@@ -2058,6 +2169,11 @@ static int smb347_probe(struct i2c_client *client)
 		smb347_irq_disable(smb);
 		return PTR_ERR(smb->usb_rdev);
 	}
+
+	ret = devm_delayed_work_autocancel(dev, &smb->online_work,
+					   smb347_online_work);
+	if (ret)
+		return ret;
 
 	if (smb->edev) {
 		smb->cable_notifier.notifier_call = extcon_cable_event;

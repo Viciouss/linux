@@ -178,6 +178,13 @@
 		clock-names = "ext_clock";
 	};
 
+	battery-policy {
+		compatible = "samsung,p4note-battery";
+		charger = <&power_supply>;
+		fuel-gauge = <&fuel_gauge>;
+		extcon = <&extcon_p4note>;
+	};
+
 	battery_cell: battery-cell {
 		compatible = "simple-battery";
 		device-chemistry = "lithium-ion";
@@ -231,7 +238,7 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		fuel-gauge@36 {
+		fuel_gauge: fuel-gauge@36 {
 			compatible = "maxim,max17042";
 			reg = <0x36>;
 			pinctrl-0 = <&fuel_alert_irq>;
@@ -239,7 +246,13 @@
 			interrupt-parent = <&gpx2>;
 			interrupts = <3 IRQ_TYPE_LEVEL_LOW>;
 			maxim,rsns-microohm = <10000>;
-			maxim,over-heat-temp = <600>;
+			/*
+			 * Matches the charging limits of battery-policy,
+			 * which stops at 50 degree Celsius after correcting
+			 * the reading of the SDI battery by 1.7 degrees.
+			 */
+			maxim,cold-temp = <(-50)>;
+			maxim,over-heat-temp = <483>;
 			maxim,over-volt = <4300>;
 
 			power-supplies = <&power_supply>;
